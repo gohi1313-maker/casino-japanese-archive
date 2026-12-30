@@ -217,8 +217,13 @@
           목록으로
         </button>
 
-        <div class="flex items-center gap-2">
-          <button type="button" id="btnPlayAllLesson" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-navy-900 text-white text-xs sm:text-sm font-bold shadow-sm active:scale-95 transition">
+        <div class="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+          <button type="button" id="btnToggleCommute" aria-pressed="false" title="한국어 뜻 → 1초 대기 → 일본어 예문 순서로 자동 연속 재생" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white border border-line hover:border-gold-500 text-navy-900 text-xs font-bold shadow-sm active:scale-95 transition whitespace-nowrap">
+            <span id="commuteDot" class="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+            <span>출퇴근 듣기(한→일)</span>
+          </button>
+
+          <button type="button" id="btnPlayAllLesson" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-navy-900 text-white text-xs sm:text-sm font-bold shadow-sm active:scale-95 transition whitespace-nowrap">
             <span id="playAllIcon">
               <svg class="w-3.5 h-3.5 text-gold-300" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
             </span>
@@ -347,6 +352,7 @@
     const STORE_COMPLETED = 'casino_jp_completed_v1';
     const STORE_CUSTOM = 'casino_jp_custom_lessons_v2';
     const STORE_SPEED = 'casino_jp_tts_speed_v1';
+    const STORE_COMMUTE = 'casino_jp_commute_mode_v1';
     const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1kzIja-xZZuODnahHjpKBq6RuRKZhlv6-tvaPhyJbOjI/export?format=csv&gid=0';
 
     // RFC-4180 compliant CSV parser (handles quoted commas, escaped quotes, CRLF/LF newlines, UTF-8 BOM)
@@ -591,6 +597,7 @@
     let completedWeeks = new Set(loadJSON(STORE_COMPLETED, []));
     let customLessons = loadJSON(STORE_CUSTOM, {});
     let speechRate = Number(loadJSON(STORE_SPEED, 1.0)) === 0.75 ? 0.75 : 1.0;
+    let commuteMode = Boolean(loadJSON(STORE_COMMUTE, false));
 
     let selectedCategory = 'all';
     let searchQuery = '';
@@ -601,10 +608,13 @@
     let slideDirection = null;
 
     let jaVoice = null;
+    let koVoice = null;
     let activePlayId = null;
     let queueActive = false;
     let queueItems = [];
     let queueIndex = 0;
+    let queueTimer = null;
+    let queueToken = 0;
     let toastTimer = null;
 
     function esc(s) {
@@ -658,6 +668,11 @@
         vs.find(v => v.lang === 'ja-JP') ||
         vs.find(v => v.lang && v.lang.toLowerCase().startsWith('ja')) ||
         null;
+      koVoice =
+        vs.find(v => v.lang === 'ko-KR' && /google|yuna|sora|heami|sunhi|seoyeon/i.test(v.name)) ||
+        vs.find(v => v.lang === 'ko-KR') ||
+        vs.find(v => v.lang && v.lang.toLowerCase().startsWith('ko')) ||
+        null;
       if (st) {
         st.textContent = jaVoice ? `음성 준비됨 · ${jaVoice.name}` : '듣기 버튼 클릭 시 일본어 음성 자동 연결';
       }
@@ -672,9 +687,25 @@
     }
 
     function stopAllSpeech() {
+      queueToken += 1;
+      if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
       queueActive = false; queueItems = []; queueIndex = 0; activePlayId = null;
       if ('speechSynthesis' in window) { try { window.speechSynthesis.cancel(); } catch (e) {} }
       updateAudioUI();
+    }
+
+    function updateCommuteUI() {
+      const btn = document.getElementById('btnToggleCommute');
+      const dot = document.getElementById('commuteDot');
+      if (!btn || !dot) return;
+      btn.setAttribute('aria-pressed', commuteMode ? 'true' : 'false');
+      if (commuteMode) {
+        btn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-gold-500 border border-gold-500 text-navy-950 text-xs font-extrabold shadow-sm active:scale-95 transition whitespace-nowrap';
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-navy-900';
+      } else {
+        btn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white border border-line hover:border-gold-500 text-navy-900 text-xs font-bold shadow-sm active:scale-95 transition whitespace-nowrap';
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-slate-300';
+      }
     }
 
     function speakText(text, rateOverride, playId) {
@@ -701,14 +732,48 @@
       if (queueActive) { stopAllSpeech(); return; }
       if (!('speechSynthesis' in window)) { showToast('음성 재생 미지원 브라우저입니다.'); return; }
       const items = [];
-      (lesson.formulas || []).forEach((f, i) => {
-        const t = cleanSpeak(f.hira || f.jp);
-        if (t) items.push({ text: t, id: `formula-${i}`, label: f.jp });
-      });
-      (lesson.examples || []).forEach((ex, i) => {
-        const t = cleanSpeak(ex.jp);
-        if (t) items.push({ text: t, id: `example-${i}`, label: ex.jp });
-      });
+      if (commuteMode) {
+        const exList = lesson.examples || [];
+        exList.forEach((ex, i) => {
+          const koText = String(ex.ko || '').trim();
+          const jpText = cleanSpeak(ex.jp);
+          if (koText && jpText) {
+            items.push({
+              text: koText, lang: 'ko-KR', id: `example-${i}`,
+              label: `출퇴근 ${i + 1}/${exList.length} · 한국어 · ${koText}`,
+              delayAfter: 1000
+            });
+            items.push({
+              text: jpText, lang: 'ja-JP', id: `example-${i}`,
+              label: `출퇴근 ${i + 1}/${exList.length} · 일본어 · ${ex.jp}`,
+              delayAfter: 800
+            });
+          } else if (jpText) {
+            items.push({
+              text: jpText, lang: 'ja-JP', id: `example-${i}`,
+              label: `출퇴근 ${i + 1}/${exList.length} · ${ex.jp}`,
+              delayAfter: 800
+            });
+          }
+        });
+        if (!items.length) { showToast('이 주차에는 재생할 예문이 없습니다.'); return; }
+        if (!koVoice && !jaVoice) {
+          showToast('기기 기본 음성으로 재생합니다 (한국어/일본어 음성 미설치).');
+        } else if (!koVoice) {
+          showToast('ko-KR 음성 미설치 · 기기 기본 음성으로 한국어 뜻을 읽습니다.');
+        } else if (!jaVoice) {
+          showToast('ja-JP 음성 미설치 · 기기 기본 음성으로 일본어 예문을 읽습니다.');
+        }
+      } else {
+        (lesson.formulas || []).forEach((f, i) => {
+          const t = cleanSpeak(f.hira || f.jp);
+          if (t) items.push({ text: t, lang: 'ja-JP', id: `formula-${i}`, label: f.jp, delayAfter: 400 });
+        });
+        (lesson.examples || []).forEach((ex, i) => {
+          const t = cleanSpeak(ex.jp);
+          if (t) items.push({ text: t, lang: 'ja-JP', id: `example-${i}`, label: ex.jp, delayAfter: 400 });
+        });
+      }
       if (!items.length) return;
       stopAllSpeech();
       queueActive = true; queueItems = items; queueIndex = 0;
@@ -717,16 +782,33 @@
 
     function playNext() {
       if (!queueActive || queueIndex >= queueItems.length) { stopAllSpeech(); return; }
+      const myToken = queueToken;
       const cur = queueItems[queueIndex];
       activePlayId = cur.id;
+      const isKo = cur.lang === 'ko-KR';
       const u = new SpeechSynthesisUtterance(cur.text);
-      u.lang = 'ja-JP';
-      if (jaVoice) u.voice = jaVoice;
-      u.rate = speechRate;
-      updateAudioUI(`${queueIndex + 1}/${queueItems.length} · ${cur.label}`, speechRate);
-      u.onend = () => { if (!queueActive) return; queueIndex += 1; setTimeout(() => { if (queueActive) playNext(); }, 400); };
-      u.onerror = () => stopAllSpeech();
-      try { window.speechSynthesis.speak(u); } catch (e) { stopAllSpeech(); }
+      u.lang = cur.lang || 'ja-JP';
+      if (isKo && koVoice) u.voice = koVoice;
+      else if (!isKo && jaVoice) u.voice = jaVoice;
+      u.rate = isKo ? 1.0 : speechRate;
+      const bannerLabel = commuteMode ? cur.label : `${queueIndex + 1}/${queueItems.length} · ${cur.label}`;
+      updateAudioUI(bannerLabel, u.rate);
+      const advance = (delayMs) => {
+        if (!queueActive || myToken !== queueToken) return;
+        queueIndex += 1;
+        if (queueIndex >= queueItems.length) { stopAllSpeech(); return; }
+        queueTimer = setTimeout(() => {
+          queueTimer = null;
+          if (queueActive && myToken === queueToken) playNext();
+        }, delayMs);
+      };
+      u.onend = () => advance(cur.delayAfter != null ? cur.delayAfter : 400);
+      u.onerror = (ev) => {
+        if (!queueActive || myToken !== queueToken) return;
+        if (ev && (ev.error === 'canceled' || ev.error === 'interrupted')) return;
+        advance(250);
+      };
+      try { window.speechSynthesis.speak(u); } catch (e) { advance(250); }
     }
 
     function updateAudioUI(statusText, rateUsed) {
@@ -1260,6 +1342,17 @@
     document.querySelectorAll('[data-open-week]').forEach(b => b.addEventListener('click', () => openLesson(Number(b.getAttribute('data-open-week')))));
     document.getElementById('btnToggleLessonComplete').addEventListener('click', () => { if (activeWeek) toggleDone(activeWeek); });
     document.getElementById('btnPlayAllLesson').addEventListener('click', () => { if (activeWeek) startPlayAll(getLesson(activeWeek)); });
+    document.getElementById('btnToggleCommute').addEventListener('click', () => {
+      commuteMode = !commuteMode;
+      saveJSON(STORE_COMMUTE, commuteMode);
+      updateCommuteUI();
+      if (queueActive && activeWeek) {
+        stopAllSpeech();
+        startPlayAll(getLesson(activeWeek));
+      } else {
+        showToast(commuteMode ? '출퇴근 듣기(한→일) 켜짐' : '출퇴근 듣기(한→일) 꺼짐');
+      }
+    });
     document.getElementById('btnStopAudio').addEventListener('click', stopAllSpeech);
     document.getElementById('modeCardBtn').addEventListener('click', () => { viewerMode = 'card'; updateModeUI(); renderLessonBody(); });
     document.getElementById('modeListBtn').addEventListener('click', () => { viewerMode = 'list'; updateModeUI(); renderLessonBody(); });
@@ -1285,6 +1378,7 @@
 
     updateSpeedUI();
     updateProgressUI();
+    updateCommuteUI();
     renderCategoryPills();
     renderGrid();
     fetchLiveSheetData();
