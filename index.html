@@ -250,6 +250,11 @@
         </button>
 
         <div class="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+          <button type="button" id="btnCopyWeekLink" title="현재 주차 직통 링크 복사" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white border border-line hover:border-gold-500 text-navy-900 text-xs font-bold shadow-sm active:scale-95 transition whitespace-nowrap">
+            <svg class="w-3.5 h-3.5 text-slate-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/></svg>
+            <span id="copyWeekLinkLabel">링크 복사</span>
+          </button>
+
           <button type="button" id="btnToggleCommute" aria-pressed="false" title="한국어 뜻 → 1초 대기 → 일본어 예문 순서로 자동 연속 재생" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white border border-line hover:border-gold-500 text-navy-900 text-xs font-bold shadow-sm active:scale-95 transition whitespace-nowrap">
             <span id="commuteDot" class="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
             <span>출퇴근 듣기(한→일)</span>
@@ -608,6 +613,11 @@
               updatePrevNextWeekUI();
             }
           }
+          if (pendingHashWeek && getLesson(pendingHashWeek)) {
+            const targetW = pendingHashWeek;
+            pendingHashWeek = null;
+            openLesson(targetW, { fromHash: true });
+          }
           if (syncWrap && syncTxt) {
             syncTxt.textContent = result.addedNewWeeks > 0
               ? `실시간 연동됨 · 신규 ${result.addedNewWeeks}주 반영`
@@ -650,6 +660,8 @@
     let queueTimer = null;
     let queueToken = 0;
     let toastTimer = null;
+    let pendingHashWeek = null;
+    let copyLinkTimer = null;
 
     function esc(s) {
       return String(s ?? '')
@@ -1146,11 +1158,76 @@
       el.addEventListener('mouseleave', end);
     }
 
-    function openLesson(w) {
+    function parseWeekHash(hashStr) {
+      const m = String(hashStr || '').trim().match(/^#w=(\d+)$/);
+      if (!m) return null;
+      const num = Number(m[1]);
+      return Number.isInteger(num) && num > 0 ? num : null;
+    }
+
+    function copyCurrentWeekLink() {
+      if (!activeWeek) return;
+      const base = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+      const url = `${base}#w=${activeWeek}`;
+      const btn = document.getElementById('btnCopyWeekLink');
+      const lbl = document.getElementById('copyWeekLinkLabel');
+      const onCopied = () => {
+        if (lbl) lbl.textContent = '복사됨';
+        if (btn) {
+          btn.classList.remove('bg-white', 'border-line', 'text-navy-900');
+          btn.classList.add('bg-gold-50', 'border-gold-500', 'text-gold-700');
+        }
+        clearTimeout(copyLinkTimer);
+        copyLinkTimer = setTimeout(() => {
+          if (lbl) lbl.textContent = '링크 복사';
+          if (btn) {
+            btn.classList.remove('bg-gold-50', 'border-gold-500', 'text-gold-700');
+            btn.classList.add('bg-white', 'border-line', 'text-navy-900');
+          }
+        }, 1800);
+        showToast(`${activeWeek}주차 링크를 복사했습니다.`);
+      };
+      const fallbackCopy = () => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = url;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) { onCopied(); return; }
+        } catch (e) {}
+        showToast('링크 복사에 실패했습니다.');
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(url).then(onCopied).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
+    function openLesson(w, opts) {
+      const fromHash = Boolean(opts && opts.fromHash);
       stopAllSpeech();
       const l = getLesson(w);
       if (!l) return;
-      activeWeek = w; currentCardPage = 0; slideDirection = null;
+      const wasOpen = activeWeek !== null;
+      activeWeek = l.week; currentCardPage = 0; slideDirection = null;
+      const targetHash = `#w=${l.week}`;
+      if (!fromHash && window.location.hash !== targetHash) {
+        try {
+          if (wasOpen) {
+            history.replaceState({ week: l.week }, '', targetHash);
+          } else {
+            history.pushState({ week: l.week }, '', targetHash);
+          }
+        } catch (e) {
+          window.location.hash = targetHash;
+        }
+      }
       document.getElementById('archiveView').classList.add('hidden');
       document.getElementById('lessonView').classList.remove('hidden');
       document.getElementById('lessonWeekBadge').textContent = `${l.week}주차`;
@@ -1163,9 +1240,17 @@
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
-    function closeLesson() {
+    function closeLesson(opts) {
+      const fromHash = Boolean(opts && opts.fromHash);
       stopAllSpeech();
       activeWeek = null;
+      if (!fromHash && parseWeekHash(window.location.hash) !== null) {
+        try {
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+        } catch (e) {
+          window.location.hash = '';
+        }
+      }
       document.getElementById('lessonView').classList.add('hidden');
       document.getElementById('archiveView').classList.remove('hidden');
       renderGrid();
@@ -1376,8 +1461,21 @@
     }
 
     // Wire events
-    document.getElementById('btnGoHome').addEventListener('click', closeLesson);
-    document.getElementById('btnBackToList').addEventListener('click', closeLesson);
+    document.getElementById('btnGoHome').addEventListener('click', () => closeLesson());
+    document.getElementById('btnBackToList').addEventListener('click', () => closeLesson());
+    document.getElementById('btnCopyWeekLink').addEventListener('click', copyCurrentWeekLink);
+    window.addEventListener('hashchange', () => {
+      const w = parseWeekHash(window.location.hash);
+      if (w) {
+        if (getLesson(w)) {
+          if (activeWeek !== w) openLesson(w, { fromHash: true });
+        } else {
+          pendingHashWeek = w;
+        }
+      } else if (activeWeek !== null) {
+        closeLesson({ fromHash: true });
+      }
+    });
     document.getElementById('speedNormalBtn').addEventListener('click', () => { speechRate = 1.0; saveJSON(STORE_SPEED, 1.0); updateSpeedUI(); showToast('기본 속도 (1.0x)'); });
     document.getElementById('speedSlowBtn').addEventListener('click', () => { speechRate = 0.75; saveJSON(STORE_SPEED, 0.75); updateSpeedUI(); showToast('천천히 (0.75x)'); });
     document.getElementById('fontNormalBtn').addEventListener('click', () => { fontSize = 'normal'; saveJSON(STORE_FONT_SIZE, 'normal'); updateFontSizeUI(); showToast('글자 크기: 보통'); });
@@ -1435,6 +1533,14 @@
     updateCommuteUI();
     renderCategoryPills();
     renderGrid();
+    const initialHashWeek = parseWeekHash(window.location.hash);
+    if (initialHashWeek) {
+      if (getLesson(initialHashWeek)) {
+        openLesson(initialHashWeek, { fromHash: true });
+      } else {
+        pendingHashWeek = initialHashWeek;
+      }
+    }
     fetchLiveSheetData();
   </script>
 </body>
